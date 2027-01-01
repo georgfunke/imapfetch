@@ -1,6 +1,6 @@
 use super::{
     MailSource,
-    common::{Backoff, ImapConnection},
+    common::{Backoff, ImapConnection, MessageTooLarge},
 };
 use crate::{
     config::ImapIdleSourceConfig,
@@ -8,7 +8,7 @@ use crate::{
 };
 use async_std::{future::timeout, task};
 use futures::{future::FutureExt, pin_mut, select};
-use std::{thread, time::Duration};
+use std::{collections::HashSet, thread, time::Duration};
 use tracing::{Span, debug, error, info, info_span, trace, warn};
 
 pub struct ImapIdleSource {
@@ -80,6 +80,8 @@ impl MailSource for ImapIdleSource {
             let stop_future = channel.next().fuse();
             pin_mut!(stop_future);
             let mut backoff = Backoff::new();
+            // rejected mails stay unread, so remember which were already reported
+            let mut reported: HashSet<(String, u32)> = HashSet::new();
 
             loop {
                 if channel.is_closed() {
@@ -90,6 +92,19 @@ impl MailSource for ImapIdleSource {
                 let mut retry_scan = false;
                 match task::block_on(con.iter_unseen_by_name(&config.path)) {
                     Ok(unseen_messages) => unseen_messages.for_each(|unseen_message| {
+                        if let Err(e) = &unseen_message
+                            && let Some(dst) = &config.oversize_notice_to
+                            && let Some(large) = e.downcast_ref::<MessageTooLarge>()
+                            && reported.insert((large.message_id.clone(), large.size))
+                        {
+                            let notice = Mail::from_rfc822(
+                                name.clone(),
+                                large.notice_mail(&name, &config.path),
+                            );
+                            if let Err(e) = channel.notify_notice(dst, notice) {
+                                warn!("Failed to send oversize notice: {}", e);
+                            }
+                        }
                         if let Ok((message_id, unseen_message)) = unseen_message {
                             if config.logging {
                                 info!(

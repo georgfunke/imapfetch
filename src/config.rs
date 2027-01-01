@@ -159,6 +159,21 @@ impl ConfigContainer {
                 }
             }
         }
+        for (srcname, src) in &self.sources {
+            let notice_to = match src {
+                SourceConfig::ImapPoll(c) => &c.oversize_notice_to,
+                SourceConfig::ImapIdle(c) => &c.oversize_notice_to,
+                SourceConfig::Test(_) => continue,
+            };
+            if let Some(dstname) = notice_to
+                && !self.destinations.contains_key(dstname)
+            {
+                return Err(format!(
+                    "Unknown destination: {} specified in oversize_notice_to of source {}",
+                    dstname, srcname
+                ));
+            }
+        }
         for (filtername, filter) in &self.filters {
             let route = filter.route();
             for (field, dstname) in route
@@ -251,6 +266,9 @@ pub struct ImapPollSourceConfig {
     pub auth: AuthMethod,
     #[serde(default = "default_max_message_size")]
     pub max_message_size: u32,
+    /// Destination that receives a plain text notice when a mail is rejected for its size
+    #[serde(default)]
+    pub oversize_notice_to: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -266,6 +284,9 @@ pub struct ImapIdleSourceConfig {
     pub auth: AuthMethod,
     #[serde(default = "default_max_message_size")]
     pub max_message_size: u32,
+    /// Destination that receives a plain text notice when a mail is rejected for its size
+    #[serde(default)]
+    pub oversize_notice_to: Option<String>,
 }
 
 fn default_max_message_size() -> u32 {
