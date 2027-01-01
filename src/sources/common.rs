@@ -45,10 +45,32 @@ impl Backoff {
 }
 
 #[derive(Debug)]
-struct MessageTooLarge {
-    message_id: String,
-    size: u32,
-    limit: u32,
+pub struct MessageTooLarge {
+    pub message_id: String,
+    pub size: u32,
+    pub limit: u32,
+}
+impl MessageTooLarge {
+    /// Builds a plain text mail informing about the rejected message
+    pub fn notice_mail(&self, srcname: &str, mailbox: &str) -> Vec<u8> {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!(
+            "From: imapfetch@localhost\r\nSubject: Imapfetch: message rejected (too large)\r\n\
+             Message-ID: <oversize-{unix}-{srcname}-{id}@imapfetch>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+             Imapfetch rejected a message because it is too large.\r\n\r\n\
+             Source: {srcname}\r\nMailbox: {mailbox}\r\nSequence number: {id}\r\n\
+             Size: {size} bytes\r\nLimit: {limit} bytes\r\n\r\n\
+             The message was not downloaded and remains unread on the server.\r\n",
+            id = self.message_id,
+            size = self.size,
+            limit = self.limit,
+        )
+        .into_bytes()
+    }
 }
 impl std::fmt::Display for MessageTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

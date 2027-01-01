@@ -1,13 +1,13 @@
 use super::{
     MailSource,
-    common::{ImapConnection, MailPath},
+    common::{ImapConnection, MailPath, MessageTooLarge},
 };
 use crate::{
     config::ImapPollSourceConfig,
     hub::{HubSourceChannel, Mail, MailAgent, spawn_in_span},
 };
 use async_std::task;
-use std::{sync::mpsc, thread, time::Duration};
+use std::{collections::HashSet, sync::mpsc, thread, time::Duration};
 use tracing::{Span, debug, error, info, info_span, trace, warn};
 
 pub struct ImapPollSource {
@@ -60,6 +60,8 @@ impl MailSource for ImapPollSource {
                 config.auth.clone(),
                 config.max_message_size,
             );
+            // rejected mails stay unread, so remember which were already reported
+            let mut reported: HashSet<(String, String, u32)> = HashSet::new();
             loop {
                 channel.heartbeat();
                 debug!("Polling for unread mails");
@@ -70,6 +72,23 @@ impl MailSource for ImapPollSource {
                             let mut unread_mails = Vec::new();
                             match task::block_on(con.iter_unseen(&mailbox)) {
                                 Ok(unseen_messages) => unseen_messages.for_each(|unseen_message| {
+                                    if let Err(e) = &unseen_message
+                                        && let Some(dst) = &config.oversize_notice_to
+                                        && let Some(large) = e.downcast_ref::<MessageTooLarge>()
+                                        && reported.insert((
+                                            mailbox.path(),
+                                            large.message_id.clone(),
+                                            large.size,
+                                        ))
+                                    {
+                                        let notice = Mail::from_rfc822(
+                                            name.clone(),
+                                            large.notice_mail(&name, &mailbox.path()),
+                                        );
+                                        if let Err(e) = channel.notify_notice(dst, notice) {
+                                            warn!("Failed to send oversize notice: {}", e);
+                                        }
+                                    }
                                     if let Ok((message_id, unseen_message)) = unseen_message {
                                         if config.logging {
                                             info!(
