@@ -56,10 +56,10 @@ impl MailFilter for ExecFilter {
         match status.code() {
             Some(0) if output.is_empty() => Ok(Verdict::Accept(original)),
             Some(0) => Ok(Verdict::Accept(output)),
-            Some(1) => Ok(Verdict::Drop(format!(
-                "exec filter {} rejected the mail",
-                self.name
-            ))),
+            Some(1) => Ok(Verdict::Drop(
+                format!("exec filter {} rejected the mail", self.name),
+                if output.is_empty() { original } else { output },
+            )),
             other => Err(format!(
                 "Filter {} failed with exit status {:?}",
                 self.name, other
@@ -91,7 +91,8 @@ mod tests {
     fn exit_codes_map_to_verdicts() {
         assert!(matches!(run("cat >/dev/null"), Ok(Verdict::Accept(d)) if d == b"mail"));
         assert!(matches!(run("cat; echo X"), Ok(Verdict::Accept(d)) if d == b"mailX\n"));
-        assert!(matches!(run("exit 1"), Ok(Verdict::Drop(_))));
+        assert!(matches!(run("exit 1"), Ok(Verdict::Drop(_, d)) if d == b"mail"));
+        assert!(matches!(run("cat; echo X; exit 1"), Ok(Verdict::Drop(_, d)) if d == b"mailX\n"));
         assert!(run("exit 2").is_err());
     }
 }

@@ -598,8 +598,8 @@ impl MailHub {
                         route.greylist_to,
                         route.greylist_also_deliver,
                     ),
-                    Verdict::Drop(reason) => (
-                        mail.data.clone(),
+                    Verdict::Drop(reason, data) => (
+                        data,
                         reason,
                         route.drop_to,
                         route.drop_also_deliver,

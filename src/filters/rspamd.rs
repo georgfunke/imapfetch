@@ -92,10 +92,14 @@ impl MailFilter for RspamdFilter {
         let action = result["action"].as_str().unwrap_or("no action");
         let score = result["score"].as_f64().unwrap_or(0.0);
         if self.config.drop_actions.iter().any(|a| a == action) {
-            return Ok(Verdict::Drop(format!(
-                "rspamd filter {}: action '{}', score {:.2}",
-                self.name, action, score
-            )));
+            let tagged = tag(data, true, score, action);
+            return Ok(Verdict::Drop(
+                format!(
+                    "rspamd filter {}: action '{}', score {:.2}",
+                    self.name, action, score
+                ),
+                tagged,
+            ));
         }
         let spam = !matches!(action, "no action" | "greylist");
         let tagged = tag(data, spam, score, action);
@@ -159,7 +163,7 @@ mod tests {
         let port = serve("HTTP/1.0 200 OK\r\n\r\n{\"action\":\"reject\",\"score\":20}");
         assert!(matches!(
             filter(port).check("s", b"x".to_vec()),
-            Ok(Verdict::Drop(_))
+            Ok(Verdict::Drop(..))
         ));
     }
 
