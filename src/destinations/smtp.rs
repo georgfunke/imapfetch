@@ -1,24 +1,24 @@
 use crate::{
     config::{AuthMethod, SmtpDestinationConfig},
-    hub::{DestinationMessage, HubDestinationChannel, MailAgent},
+    hub::{DestinationMessage, HubDestinationChannel, MailAgent, spawn_in_span},
 };
 use lettre::{
     Address, SmtpTransport, Transport, address::Envelope, transport::smtp::authentication as auth,
 };
-use log::{error, info, trace, warn};
 use std::thread;
+use tracing::{Span, error, info, info_span, trace, warn};
 
 use super::MailDestination;
 
 pub struct SmtpDestination {
-    log_target: String,
+    span: Span,
     config: SmtpDestinationConfig,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl SmtpDestination {
     pub fn new(name: String, config: &SmtpDestinationConfig) -> Self {
         Self {
-            log_target: format!("Smtp[{}]", name),
+            span: info_span!("Smtp", %name),
             config: config.clone(),
             worker: None,
         }
@@ -35,22 +35,19 @@ impl MailAgent for SmtpDestination {
 }
 impl MailDestination for SmtpDestination {
     fn start(&mut self, channel: HubDestinationChannel) {
-        info!(target: &self.log_target, "Starting");
-        let log_target = self.log_target.clone();
+        let _enter = self.span.enter();
+        info!("Starting");
         let recipient: Address = match self.config.recipient.parse() {
             Ok(recipient) => recipient,
             Err(err) => {
-                error!(
-                    target: &log_target,
-                    "Configured recipient is not a valid mail address: {}", err
-                );
+                error!("Configured recipient is not a valid mail address: {}", err);
                 return;
             }
         };
-        trace!(target: &self.log_target, "Using Configuration:\n{:?}", self.config);
+        trace!("Using Configuration:\n{:?}", self.config);
         let config = self.config.clone();
 
-        self.worker = Some(thread::spawn(move || {
+        self.worker = Some(spawn_in_span(&self.span, move || {
             let mut connection_builder = match config.encryption {
                 crate::config::Encryption::None => SmtpTransport::builder_dangerous(&config.server),
                 crate::config::Encryption::Ssl => {
@@ -88,21 +85,24 @@ impl MailDestination for SmtpDestination {
                 let evenlope = Envelope::new(None, vec![recipient.clone()]).unwrap();
                 match mailer.send_raw(&evenlope, &mail.data) {
                     Ok(_) => {
-                        info!(target: &log_target, "Successfully sent mail");
+                        info!("Successfully sent mail");
                         channel.notify_successful_send(mail);
                     }
                     Err(err) => {
                         if err.is_permanent() {
-                            warn!(target: &log_target, "The destination server does not accept this email, will not try again:\n{}", err);
+                            warn!(
+                                "The destination server does not accept this email, will not try again:\n{}",
+                                err
+                            );
                             channel.notify_permanent_failure(mail);
                         } else {
-                            error!(target: &log_target, "Error while sending mail:\n{}", err);
+                            error!("Error while sending mail:\n{}", err);
                             channel.notify_failed_send(mail);
                         }
                     }
                 }
             }
-            info!(target: &log_target, "Stopping");
+            info!("Stopping");
         }));
     }
 }

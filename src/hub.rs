@@ -12,7 +12,6 @@ use crate::{
     },
 };
 use async_std::{channel as async_mpsc, future::timeout as await_timeout, task};
-use log::{info, warn};
 use mpsc::RecvError;
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
@@ -24,6 +23,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tracing::{info, warn};
 
 /// How often the hub checks whether the source workers are still healthy
 const SUPERVISE_INTERVAL: Duration = Duration::from_secs(10);
@@ -432,6 +432,16 @@ impl HubRetryAgentChannel {
     }
 }
 
+/// Spawn a worker thread that runs `f` inside the given `span`.
+pub fn spawn_in_span<F, T>(span: &tracing::Span, f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let span = span.clone();
+    std::thread::spawn(move || span.in_scope(f))
+}
+
 pub trait MailAgent {
     fn join(&mut self);
 }
@@ -598,12 +608,9 @@ impl MailHub {
                         route.greylist_to,
                         route.greylist_also_deliver,
                     ),
-                    Verdict::Drop(reason, data) => (
-                        data,
-                        reason,
-                        route.drop_to,
-                        route.drop_also_deliver,
-                    ),
+                    Verdict::Drop(reason, data) => {
+                        (data, reason, route.drop_to, route.drop_also_deliver)
+                    }
                 };
             if targets.is_empty() {
                 if self.logging_enabled(srcname) {
