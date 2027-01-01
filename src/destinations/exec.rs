@@ -1,26 +1,26 @@
 use crate::{
     config::ExecDestinationConfig,
-    hub::{DestinationMessage, HubDestinationChannel, MailAgent},
+    hub::{DestinationMessage, HubDestinationChannel, MailAgent, spawn_in_span},
 };
-use log::{Level as log_level, debug, error, info, log_enabled, trace};
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
     thread,
 };
+use tracing::{Level, Span, debug, enabled, error, info, info_span, trace};
 
 use super::MailDestination;
 
 pub struct ExecDestination {
     name: String,
-    log_target: String,
+    span: Span,
     config: ExecDestinationConfig,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl ExecDestination {
     pub fn new(name: String, config: &ExecDestinationConfig) -> Self {
         Self {
-            log_target: format!("ExecDst[{}]", name),
+            span: info_span!("ExecDst", %name),
             name,
             config: config.clone(),
             worker: None,
@@ -38,13 +38,13 @@ impl MailAgent for ExecDestination {
 }
 impl MailDestination for ExecDestination {
     fn start(&mut self, channel: HubDestinationChannel) {
-        info!(target: &self.log_target, "Starting");
-        trace!(target: &self.log_target, "Using Configuration:\n{:?}", self.config);
+        let _enter = self.span.enter();
+        info!("Starting");
+        trace!("Using Configuration:\n{:?}", self.config);
 
         let name = self.name.clone();
-        let log_target = self.log_target.clone();
         let config = self.config.clone();
-        self.worker = Some(thread::spawn(move || {
+        self.worker = Some(spawn_in_span(&self.span, move || {
             while let Ok(DestinationMessage::Mail { mail }) = channel.next() {
                 // spawn the process with the apropriate configuration (args, env, ..)
                 let mut exec_config = Command::new(&config.executable);
@@ -69,72 +69,52 @@ impl MailDestination for ExecDestination {
                                 // we successfully opened stdin, and piped the mail to the child
                                 // wait for child to exit
                                 let child_result = child.wait();
-                                if log_enabled!(log_level::Debug) {
+                                if enabled!(Level::DEBUG) {
                                     // if debug log is enabled, print child output
                                     // we do this manually to ensure, that child-output is one block in the log
                                     // child messages randomly mixed in would be ugly
                                     if let Some(stdout) = child.stdout.as_mut() {
                                         let mut child_log = String::new();
                                         if stdout.read_to_string(&mut child_log).is_ok() {
-                                            debug!(
-                                                target: &format!("{}[Child]", log_target),
-                                                "{}", child_log
-                                            );
+                                            debug!("{}", child_log);
                                         }
                                     }
                                 }
                                 // handle child exit status
                                 match child_result {
                                     Ok(res) => {
-                                        debug!(
-                                            target: &log_target,
-                                            "Successfully sent mail to child"
-                                        );
+                                        debug!("Successfully sent mail to child");
                                         if res.success() {
-                                            info!(
-                                                target: &log_target,
-                                                "Child exited with: {}",
-                                                res.code().unwrap_or(0)
-                                            );
+                                            info!("Child exited with: {}", res.code().unwrap_or(0));
                                             channel.notify_successful_send(mail);
                                             continue;
                                         } else {
                                             error!(
-                                                target: &log_target,
                                                 "Child exited with: {}",
                                                 res.code().unwrap_or(-1)
                                             );
                                         }
                                     }
-                                    Err(err) => error!(
-                                        target: &log_target,
-                                        "Child exited with error: {}", err
-                                    ),
+                                    Err(err) => error!("Child exited with error: {}", err),
                                 }
                             }
                             Some(Err(err)) => {
                                 // piping stdin to the child went wrong
-                                error!(
-                                    target: &log_target,
-                                    "Error while piping mail to spawned process: {}", err
-                                )
+                                error!("Error while piping mail to spawned process: {}", err)
                             }
                             None => {
-                                error!(target: &log_target, "Failed to open stdin of child process")
+                                error!("Failed to open stdin of child process")
                             }
                         }
                     }
                     Err(err) => {
-                        error!(
-                            target: &log_target,
-                            "Error while spawning configured executable: {}", err
-                        );
+                        error!("Error while spawning configured executable: {}", err);
                     }
                 }
                 // if we made it here (we continue on success), something went wrong
                 channel.notify_failed_send(mail);
             }
-            info!(target: &log_target, "Stopping");
+            info!("Stopping");
         }));
     }
 }

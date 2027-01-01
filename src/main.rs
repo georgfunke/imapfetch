@@ -7,9 +7,9 @@ mod sources;
 mod systemd;
 
 use clap::Parser;
-use log::{debug, error, info};
 use signal::{Signal, trap::Trap};
 use std::time::{Duration, Instant};
+use tracing::{debug, error, info};
 
 #[derive(Parser)]
 #[command(author,version, about, long_about = None)]
@@ -26,17 +26,21 @@ struct Cli {
     secrets: Option<String>,
 }
 fn init_logging() {
-    let mut log_builder = pretty_env_logger::formatted_builder();
-    log_builder.filter_level(log::LevelFilter::Info);
-
-    if let Ok(level) = std::env::var("RUST_LOG") {
-        log_builder.parse_filters(&level);
-    }
-    if let Ok(write_style) = std::env::var("RUST_LOG_STYLE") {
-        log_builder.parse_write_style(&write_style);
-    }
-
-    log_builder.init();
+    // Filter is configured through RUST_LOG (e.g. RUST_LOG=debug), defaulting to info
+    let filter = tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing::Level::INFO.into())
+        .from_env_lossy();
+    // RUST_LOG_STYLE=always|never|auto controls colored output
+    let ansi = match std::env::var("RUST_LOG_STYLE").as_deref() {
+        Ok("always") => true,
+        Ok("never") => false,
+        _ => std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(ansi)
+        .init();
 }
 
 fn main() {

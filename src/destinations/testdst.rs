@@ -1,21 +1,21 @@
 use crate::{
     config::TestDestinationConfig,
-    hub::{DestinationMessage, HubDestinationChannel, MailAgent},
+    hub::{DestinationMessage, HubDestinationChannel, MailAgent, spawn_in_span},
 };
-use log::{info, trace};
 use std::thread;
+use tracing::{Span, info, info_span, trace};
 
 use super::MailDestination;
 
 pub struct TestDestination {
-    log_target: String,
+    span: Span,
     config: TestDestinationConfig,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl TestDestination {
     pub fn new(name: String, config: &TestDestinationConfig) -> Self {
         Self {
-            log_target: format!("TestDst[{}]", name),
+            span: info_span!("TestDst", %name),
             config: config.clone(),
             worker: None,
         }
@@ -32,24 +32,23 @@ impl MailAgent for TestDestination {
 }
 impl MailDestination for TestDestination {
     fn start(&mut self, channel: HubDestinationChannel) {
-        info!(target: &self.log_target, "Starting");
-        trace!(target: &self.log_target, "Using Configuration:\n{:?}", self.config);
-
-        let log_target = self.log_target.clone();
+        let _enter = self.span.enter();
+        info!("Starting");
+        trace!("Using Configuration:\n{:?}", self.config);
         let config = self.config.clone();
-        self.worker = Some(thread::spawn(move || {
+        self.worker = Some(spawn_in_span(&self.span, move || {
             let mut fails_remaining = config.fail_n_first;
             while let Ok(DestinationMessage::Mail { mail }) = channel.next() {
                 if fails_remaining > 0 {
-                    info!(target: &log_target, "Got Mail: Simulating send failure.");
+                    info!("Got Mail: Simulating send failure.");
                     fails_remaining -= 1;
                     channel.notify_failed_send(mail);
                 } else {
-                    info!(target: &log_target, "Got Mail: Simulating success");
+                    info!("Got Mail: Simulating success");
                     channel.notify_successful_send(mail);
                 }
             }
-            info!(target: &log_target, "Stopping");
+            info!("Stopping");
         }));
     }
 }

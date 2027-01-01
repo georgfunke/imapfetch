@@ -1,8 +1,7 @@
 use crate::{
     config::SQLiteRetryAgentConfig,
-    hub::{Mail, MailAgent, RetryAgentMessage, message_id},
+    hub::{Mail, MailAgent, RetryAgentMessage, message_id, spawn_in_span},
 };
-use log::{error, info, warn};
 use rusqlite::{Connection, params};
 use std::{
     path::Path,
@@ -10,6 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tracing::{Span, error, info, info_span, warn};
 
 use super::MailRetryAgent;
 
@@ -125,7 +125,6 @@ fn open_checked(path: &str, key: Option<&str>) -> rusqlite::Result<Connection> {
 fn open_with_recovery(
     config: &SQLiteRetryAgentConfig,
     key: Option<&str>,
-    log_target: &str,
 ) -> Result<Connection, String> {
     let error = match open_checked(&config.path, key) {
         Ok(connection) => return Ok(connection),
@@ -140,8 +139,8 @@ fn open_with_recovery(
         return Err(error.to_string());
     };
     error!(
-        target: log_target,
-        "Retry database {} is corrupt ({}); trying backup {}", config.path, error, backup_path
+        "Retry database {} is corrupt ({}); trying backup {}",
+        config.path, error, backup_path
     );
     // Validate the backup in place first, so an unusable backup never replaces anything
     open_checked(backup_path, key).map_err(|e| {
@@ -167,7 +166,6 @@ fn open_with_recovery(
         .map_err(|e| format!("Failed to restore backup {}: {}", backup_path, e))?;
     let connection = open_checked(&config.path, key).map_err(|e| e.to_string())?;
     warn!(
-        target: log_target,
         "Restored retry database {} from backup {}; mails received since that backup are lost, the corrupt files were kept as {}.corrupt-{}*",
         config.path, backup_path, config.path, timestamp
     );
@@ -220,21 +218,13 @@ pub fn install_panic_backup(config: &SQLiteRetryAgentConfig, db_key: Option<Stri
     }));
 }
 
-fn run_backup(
-    connection: &Connection,
-    config: &SQLiteRetryAgentConfig,
-    key: Option<&str>,
-    log_target: &str,
-) {
+fn run_backup(connection: &Connection, config: &SQLiteRetryAgentConfig, key: Option<&str>) {
     let Some(backup_path) = &config.backup_path else {
         return;
     };
     match backup_database(connection, backup_path, key) {
-        Ok(()) => info!(target: log_target, "Database backed up to {}", backup_path),
-        Err(e) => error!(
-            target: log_target,
-            "Failed to back up database to {}: {}", backup_path, e
-        ),
+        Ok(()) => info!("Database backed up to {}", backup_path),
+        Err(e) => error!("Failed to back up database to {}: {}", backup_path, e),
     }
 }
 
@@ -421,7 +411,7 @@ fn reject_queue_messages(channel: &crate::hub::HubRetryAgentChannel, reason: &st
 }
 
 pub struct SQLiteRetryAgent {
-    log_target: String,
+    span: Span,
     config: SQLiteRetryAgentConfig,
     db_key: Option<String>,
     worker: Option<thread::JoinHandle<()>>,
@@ -430,7 +420,7 @@ pub struct SQLiteRetryAgent {
 impl SQLiteRetryAgent {
     pub fn new(config: &SQLiteRetryAgentConfig, db_key: Option<String>) -> Self {
         Self {
-            log_target: "RetryAgent[SQLite]".to_string(),
+            span: info_span!("RetryAgent", kind = "SQLite"),
             config: config.clone(),
             db_key,
             worker: None,
@@ -450,13 +440,9 @@ impl MailRetryAgent for SQLiteRetryAgent {
     fn start(&mut self, channel: crate::hub::HubRetryAgentChannel) {
         let config = self.config.clone();
         let db_key = self.db_key.clone();
-        let log_target = self.log_target.clone();
 
-        self.worker = Some(thread::spawn(move || {
-            info!(
-                target: &log_target,
-                "Opening retry database: {}", config.path
-            );
+        self.worker = Some(spawn_in_span(&self.span, move || {
+            info!("Opening retry database: {}", config.path);
             let parent = Path::new(&config.path).parent();
             let dir_result = match parent {
                 Some(dir) if !dir.as_os_str().is_empty() => std::fs::create_dir_all(dir),
@@ -464,15 +450,12 @@ impl MailRetryAgent for SQLiteRetryAgent {
             };
             let mut connection = match dir_result
                 .map_err(|e| e.to_string())
-                .and_then(|_| open_with_recovery(&config, db_key.as_deref(), &log_target))
+                .and_then(|_| open_with_recovery(&config, db_key.as_deref()))
             {
                 Ok(connection) => connection,
                 Err(e) => {
                     let reason = format!("Failed to open retry database {}: {}", config.path, e);
-                    error!(
-                        target: &log_target,
-                        "{}", reason
-                    );
+                    error!("{}", reason);
                     reject_queue_messages(&channel, &reason);
                     return;
                 }
@@ -484,7 +467,7 @@ impl MailRetryAgent for SQLiteRetryAgent {
             loop {
                 if config.backup_path.is_some() && last_backup.elapsed() >= backup_interval {
                     last_backup = Instant::now();
-                    run_backup(&connection, &config, db_key.as_deref(), &log_target);
+                    run_backup(&connection, &config, db_key.as_deref());
                 }
                 match channel.next_timeout(Duration::from_secs(1)) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -506,7 +489,7 @@ impl MailRetryAgent for SQLiteRetryAgent {
                             None => Err("Failed to read current system time".to_string()),
                         };
                         if let Err(e) = &result {
-                            error!(target: &log_target, "{}", e);
+                            error!("{}", e);
                         }
                         let _ = persisted.send(result);
                     }
@@ -519,23 +502,15 @@ impl MailRetryAgent for SQLiteRetryAgent {
                             Some(due_time) => {
                                 if config.logging {
                                     info!(
-                                        target: &log_target,
                                         "Queueing mail {} for retransmission in {}s",
-                                        mail.hash,
-                                        config.delay
+                                        mail.hash, config.delay
                                     );
                                 }
                                 if let Err(e) = store_mail(&connection, due_time, &dstname, &mail) {
-                                    error!(
-                                        target: &log_target,
-                                        "Failed to store retry-mail {}: {}", mail.hash, e
-                                    );
+                                    error!("Failed to store retry-mail {}: {}", mail.hash, e);
                                 }
                             }
-                            None => error!(
-                                target: &log_target,
-                                "Failed to calculate retry time for mail {}", mail.hash
-                            ),
+                            None => error!("Failed to calculate retry time for mail {}", mail.hash),
                         }
                     }
                     Ok(RetryAgentMessage::MailDelivered { id }) => {
@@ -545,7 +520,7 @@ impl MailRetryAgent for SQLiteRetryAgent {
                             .and_then(|duration| i64::try_from(duration.as_secs()).ok())
                             .unwrap_or(0);
                         if let Err(e) = mark_delivered(&mut connection, id, now) {
-                            error!(target: &log_target, "Failed to remove delivered mail {}: {}", id, e);
+                            error!("Failed to remove delivered mail {}: {}", id, e);
                         }
                     }
                     Ok(RetryAgentMessage::MailPermanentlyFailed { id }) => {
@@ -553,12 +528,7 @@ impl MailRetryAgent for SQLiteRetryAgent {
                             "UPDATE retry_mails SET status = 'failed' WHERE id = ?1",
                             [id],
                         ) {
-                            error!(
-                                target: &log_target,
-                                "Failed to retain permanently failed mail {}: {}",
-                                id,
-                                e
-                            );
+                            error!("Failed to retain permanently failed mail {}: {}", id, e);
                         }
                     }
                     Ok(RetryAgentMessage::RetryQueuedMail { id }) => {
@@ -572,11 +542,11 @@ impl MailRetryAgent for SQLiteRetryAgent {
                                 params![due_time, id],
                             )
                         {
-                            error!(target: &log_target, "Failed to schedule retry for mail {}: {}", id, e);
+                            error!("Failed to schedule retry for mail {}: {}", id, e);
                         }
                     }
                     Ok(RetryAgentMessage::Suspend) => {
-                        info!(target: &log_target, "Suspending");
+                        info!("Suspending");
                         suspended = true;
                         channel.confirm_suspension();
                     }
@@ -588,16 +558,13 @@ impl MailRetryAgent for SQLiteRetryAgent {
                         .ok()
                         .and_then(|duration| i64::try_from(duration.as_secs()).ok());
                     let Some(now) = now else {
-                        error!(target: &log_target, "Failed to read current system time");
+                        error!("Failed to read current system time");
                         continue;
                     };
                     let mails = match due_mails(&mut connection, now) {
                         Ok(mails) => mails,
                         Err(e) => {
-                            error!(
-                                target: &log_target,
-                                "Failed to read due retry-mails: {}", e
-                            );
+                            error!("Failed to read due retry-mails: {}", e);
                             continue;
                         }
                     };
@@ -606,19 +573,15 @@ impl MailRetryAgent for SQLiteRetryAgent {
                             Mail::from_rfc822(retry_mail.mail_from_src, retry_mail.mail_data);
                         mail.queue_id = Some(retry_mail.id);
                         if config.logging {
-                            info!(
-                                target: &log_target,
-                                "Mail {} due for delivery. Queueing.",
-                                mail.hash
-                            );
+                            info!("Mail {} due for delivery. Queueing.", mail.hash);
                         }
                         channel.notify_retry_mail(retry_mail.dstname, mail);
                     }
                 }
             }
             // Final backup on orderly shutdown: all in-flight deliveries have been recorded by now
-            run_backup(&connection, &config, db_key.as_deref(), &log_target);
-            info!(target: &log_target, "Stopping");
+            run_backup(&connection, &config, db_key.as_deref());
+            info!("Stopping");
         }));
     }
 }
@@ -660,7 +623,7 @@ mod tests {
         let config = test_config(directory.path(), "backup.sqlite");
         let backup = config.backup_path.clone().unwrap();
         {
-            let mut connection = open_with_recovery(&config, None, "test").unwrap();
+            let mut connection = open_with_recovery(&config, None).unwrap();
             let mail = Mail::from_rfc822("source".into(), b"message body".to_vec());
             queue_incoming_mail(&mut connection, &["d".into()], &mail, 100).unwrap();
             backup_database(&connection, &backup, None).unwrap();
@@ -669,7 +632,7 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", config.path));
         let _ = std::fs::remove_file(format!("{}-shm", config.path));
 
-        let mut restored = open_with_recovery(&config, None, "test").unwrap();
+        let mut restored = open_with_recovery(&config, None).unwrap();
         assert_eq!(due_mails(&mut restored, 100).unwrap().len(), 1);
         assert!(std::fs::read_dir(directory.path()).unwrap().any(|e| {
             e.unwrap()
@@ -685,7 +648,7 @@ mod tests {
         let config = test_config(directory.path(), "backup.sqlite");
         let backup = config.backup_path.clone().unwrap();
         {
-            let mut connection = open_with_recovery(&config, None, "test").unwrap();
+            let mut connection = open_with_recovery(&config, None).unwrap();
             let mail = Mail::from_rfc822("source".into(), b"message body".to_vec());
             queue_incoming_mail(&mut connection, &["d".into()], &mail, 100).unwrap();
         }
@@ -709,7 +672,7 @@ mod tests {
         let config = test_config(directory.path(), "missing.sqlite");
         std::fs::write(&config.path, vec![0x42u8; 8192]).unwrap();
 
-        assert!(open_with_recovery(&config, None, "test").is_err());
+        assert!(open_with_recovery(&config, None).is_err());
         assert_eq!(std::fs::read(&config.path).unwrap(), vec![0x42u8; 8192]);
     }
 

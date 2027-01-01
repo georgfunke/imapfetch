@@ -4,23 +4,23 @@ use super::{
 };
 use crate::{
     config::ImapIdleSourceConfig,
-    hub::{HubSourceChannel, Mail, MailAgent},
+    hub::{HubSourceChannel, Mail, MailAgent, spawn_in_span},
 };
 use async_std::{future::timeout, task};
 use futures::{future::FutureExt, pin_mut, select};
-use log::{debug, error, info, trace, warn};
 use std::{thread, time::Duration};
+use tracing::{Span, debug, error, info, info_span, trace, warn};
 
 pub struct ImapIdleSource {
     name: String,
-    log_target: String,
+    span: Span,
     config: ImapIdleSourceConfig,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl ImapIdleSource {
     pub fn new(name: String, config: &ImapIdleSourceConfig) -> Self {
         Self {
-            log_target: format!("ImapIdle[{}]", name),
+            span: info_span!("ImapIdle", %name),
             name,
             config: config.clone(),
             worker: None,
@@ -62,20 +62,19 @@ impl MailSource for ImapIdleSource {
         self.worker.take();
     }
     fn start(&mut self, channel: HubSourceChannel) {
-        info!(target: &self.log_target, "Starting");
-        trace!(target: &self.log_target, "Using Configuration:\n{:?}", self.config);
+        let _enter = self.span.enter();
+        info!("Starting");
+        trace!("Using Configuration:\n{:?}", self.config);
 
         let name = self.name.clone();
-        let log_target = self.log_target.clone();
         let config = self.config.clone();
 
-        self.worker = Some(thread::spawn(move || {
+        self.worker = Some(spawn_in_span(&self.span, move || {
             let mut con = ImapConnection::new(
                 config.server.clone(),
                 config.port,
                 config.auth.clone(),
                 config.max_message_size,
-                log_target.clone(),
             );
 
             let stop_future = channel.next().fuse();
@@ -94,7 +93,6 @@ impl MailSource for ImapIdleSource {
                         if let Ok((message_id, unseen_message)) = unseen_message {
                             if config.logging {
                                 info!(
-                                    target: &log_target,
                                     "Received IMAP message: source={}, mailbox={}, sequence_id={}, size={}",
                                     name,
                                     config.path,
@@ -108,7 +106,6 @@ impl MailSource for ImapIdleSource {
                                 Ok(()) => unread_mails.push(message_id),
                                 Err(e) => {
                                     warn!(
-                                        target: &log_target,
                                         "Failed to persist received mail; leaving it on the IMAP server: {}",
                                         e
                                     );
@@ -119,7 +116,6 @@ impl MailSource for ImapIdleSource {
                     }),
                     Err(e) => {
                         warn!(
-                            target: &log_target,
                             "Failed to scan mailbox {}:\n{}",
                             config.path,
                             e
@@ -130,15 +126,12 @@ impl MailSource for ImapIdleSource {
                     && let Err(e) =
                         task::block_on(con.acknowledge_mails(&unread_mails, !config.keep))
                 {
-                    warn!(
-                        target: &log_target,
-                        "Failed to acknowledge messages in mailbox\n{}", e
-                    );
+                    warn!("Failed to acknowledge messages in mailbox\n{}", e);
                     retry_scan = true;
                 }
                 if retry_scan {
                     if backoff_sleep(&channel, &mut backoff) {
-                        info!(target: &log_target, "Stopping");
+                        info!("Stopping");
                         return;
                     }
                     continue;
@@ -146,22 +139,15 @@ impl MailSource for ImapIdleSource {
 
                 loop {
                     // inner loop used only if something fails while entering IDLE state and we need to retry
-                    debug!(
-                        target: &log_target,
-                        "Entering IMAP IDLE to wait for server notification"
-                    );
+                    debug!("Entering IMAP IDLE to wait for server notification");
                     match task::block_on(con.select(&config.path)) {
                         Ok(_) => {}
                         Err(e) => {
-                            error!(
-                                target: &log_target,
-                                "Failed to enter IMAP IDLE state:\n{}",
-                                e.backtrace()
-                            );
+                            error!("Failed to enter IMAP IDLE state:\n{}", e.backtrace());
                             // connection-lost errors should be handled by the connection, so this could
                             // be an authentication error, or a temporary unavailable server. Wait a bit and retry
                             if backoff_sleep(&channel, &mut backoff) {
-                                info!(target: &log_target, "Stopping");
+                                info!("Stopping");
                                 return;
                             }
                             continue;
@@ -170,13 +156,9 @@ impl MailSource for ImapIdleSource {
                     let mut idle_handle = match task::block_on(con.idle()) {
                         Ok(idle_handle) => idle_handle,
                         Err(e) => {
-                            error!(
-                                target: &log_target,
-                                "Failed to enter IMAP IDLE state:\n{}",
-                                e.backtrace()
-                            );
+                            error!("Failed to enter IMAP IDLE state:\n{}", e.backtrace());
                             if backoff_sleep(&channel, &mut backoff) {
-                                info!(target: &log_target, "Stopping");
+                                info!("Stopping");
                                 return;
                             }
                             continue;
@@ -202,10 +184,10 @@ impl MailSource for ImapIdleSource {
                         }
                     });
                     if should_exit {
-                        info!(target: &log_target, "Stopping");
+                        info!("Stopping");
                         return;
                     }
-                    debug!(target: &log_target, "IDLE interrupted");
+                    debug!("IDLE interrupted");
                     break; // no error -> go to outer loop to fetch mails and return to the IDLE state
                 }
             }
