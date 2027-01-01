@@ -47,6 +47,15 @@ impl MailDestination for SmtpDestination {
         trace!("Using Configuration:\n{:?}", self.config);
         let config = self.config.clone();
 
+        if matches!(config.encryption, crate::config::Encryption::None)
+            && matches!(
+                config.auth,
+                Some(AuthMethod::Plain { .. } | AuthMethod::Login { .. })
+            )
+        {
+            error!("Refusing to send SMTP credentials without encryption; use ssl or starttls");
+            return;
+        }
         self.worker = Some(spawn_in_span(&self.span, move || {
             let mut connection_builder = match config.encryption {
                 crate::config::Encryption::None => SmtpTransport::builder_dangerous(&config.server),

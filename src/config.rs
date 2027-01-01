@@ -215,7 +215,7 @@ impl ConfigContainer {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "type")]
 pub enum AuthMethod {
@@ -236,6 +236,31 @@ pub enum AuthMethod {
         #[serde(skip)]
         password: String,
     },
+}
+
+// Manual impl so resolved passwords never end up in logs
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Plain {
+                user, password_ref, ..
+            } => f
+                .debug_struct("Plain")
+                .field("user", user)
+                .field("password_ref", password_ref)
+                .field("password", &"***")
+                .finish(),
+            Self::Login {
+                user, password_ref, ..
+            } => f
+                .debug_struct("Login")
+                .field("user", user)
+                .field("password_ref", password_ref)
+                .field("password", &"***")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -370,7 +395,7 @@ fn default_rspamd_drop_actions() -> Vec<String> {
     vec!["reject".to_owned()]
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RspamdFilterConfig {
     pub server: String,
@@ -419,6 +444,25 @@ pub struct ExecFilterConfig {
     /// See `RspamdFilterConfig::max_attempts`
     #[serde(default)]
     pub max_attempts: Option<u32>,
+}
+
+// Manual impl so the resolved password never ends up in logs
+impl std::fmt::Debug for RspamdFilterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RspamdFilterConfig")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("password_ref", &self.password_ref)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("timeout", &self.timeout)
+            .field("drop_actions", &self.drop_actions)
+            .field("drop_to", &self.drop_to)
+            .field("greylist_to", &self.greylist_to)
+            .field("greylist_also_deliver", &self.greylist_also_deliver)
+            .field("drop_also_deliver", &self.drop_also_deliver)
+            .field("max_attempts", &self.max_attempts)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
